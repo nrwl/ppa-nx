@@ -7,9 +7,67 @@ on:
         description: 'Version to publish'
         required: true
         type: string
+  schedule:
+    # Run daily at midnight EST (5:00 UTC)
+    - cron: '0 5 * * *'
 
 jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      should-publish: ${{ steps.check.outputs.should-publish }}
+    steps:
+      - name: Check for new npm version
+        id: check
+        run: |
+          # If manually triggered, use the provided version
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+            echo "should-publish=true" >> $GITHUB_OUTPUT
+            echo "Manual trigger: will publish version ${{ github.event.inputs.version }}"
+            exit 0
+          fi
+
+          # Get latest nx version from npm
+          LATEST_VERSION=$(npm view nx version)
+          echo "Latest npm version: $LATEST_VERSION"
+
+          # Get the publish date for this version (in seconds since epoch)
+          PUBLISH_TIME=$(npm view nx time --json | grep "\"${LATEST_VERSION}\":" | cut -d'"' -f4)
+          echo "Publish time: $PUBLISH_TIME"
+
+          # Convert ISO 8601 timestamp to epoch
+          # GitHub Actions runners use Ubuntu, which supports date -d
+          PUBLISH_TIMESTAMP=$(date -d "$PUBLISH_TIME" +%s)
+          CURRENT_TIMESTAMP=$(date +%s)
+          TIME_DIFF=$((CURRENT_TIMESTAMP - PUBLISH_TIMESTAMP))
+          HOURS_DIFF=$((TIME_DIFF / 3600))
+
+          echo "Published $HOURS_DIFF hours ago"
+
+          # Check if published within last 24 hours
+          if [ $HOURS_DIFF -gt 24 ]; then
+            echo "Version $LATEST_VERSION was published more than 24 hours ago, skipping"
+            echo "should-publish=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          # New version found!
+          echo "New version $LATEST_VERSION found (published $HOURS_DIFF hours ago)"
+          echo "version=$LATEST_VERSION" >> $GITHUB_OUTPUT
+          echo "should-publish=true" >> $GITHUB_OUTPUT
+
+      - name: Summary
+        if: steps.check.outputs.should-publish == 'true'
+        run: |
+          echo "## New Version Detected" >> $GITHUB_STEP_SUMMARY
+          echo "- **Version**: ${{ steps.check.outputs.version }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Action**: Publishing to PPA" >> $GITHUB_STEP_SUMMARY
+
   publish-ppa:
+    needs: check-version
+    if: needs.check-version.outputs.should-publish == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -75,10 +133,10 @@ jobs:
 
       - name: Create source package directory
         env:
-          VERSION: ${{ github.event.inputs.version }}
+          VERSION: ${{ needs.check-version.outputs.version }}
           UBUNTU_SERIES: ${{ matrix.ubuntu_series }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="${{ needs.check-version.outputs.version }}"
           DEBIAN_VERSION="${VERSION}-1ppa1~${UBUNTU_SERIES}1"
           
           # Create source directory
@@ -119,11 +177,11 @@ jobs:
           EOF
       - name: Build source package
         env:
-          VERSION: ${{ github.event.inputs.version }}
+          VERSION: ${{ needs.check-version.outputs.version }}
           UBUNTU_SERIES: ${{ matrix.ubuntu_series }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          cd "nx-${{ github.event.inputs.version }}"
+          cd "nx-${{ needs.check-version.outputs.version }}"
           
           echo "Building source package with debuild"
           echo "Using GPG key ID: $GPG_KEY_ID"
@@ -152,7 +210,7 @@ jobs:
 
       - name: Upload to PPA
         env:
-          VERSION: ${{ github.event.inputs.version }}
+          VERSION: ${{ needs.check-version.outputs.version }}
           UBUNTU_SERIES: ${{ matrix.ubuntu_series }}
         run: |
           # Find the changes file
@@ -172,7 +230,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: build-artifacts-${{ github.event.inputs.version }}-${{ matrix.ubuntu_series }}
+          name: build-artifacts-${{ needs.check-version.outputs.version }}-${{ matrix.ubuntu_series }}
           path: |
             *.deb
             *.dsc
@@ -182,7 +240,7 @@ jobs:
 
       - name: Summary
         env:
-          VERSION: ${{ github.event.inputs.version }}
+          VERSION: ${{ needs.check-version.outputs.version }}
           UBUNTU_SERIES: ${{ matrix.ubuntu_series }}
         run: |
           echo "## PPA Upload Summary - $UBUNTU_SERIES" >> $GITHUB_STEP_SUMMARY
